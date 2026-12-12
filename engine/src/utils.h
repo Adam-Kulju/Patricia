@@ -2,39 +2,35 @@
 #include "defs.h"
 #include "nnue.h"
 #include "params.h"
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <mutex>
-#include <stdio.h>
 #include <thread>
 #include <vector>
 
 using std::array;
-
-typedef unsigned __int128 uint128_t;
+using uint128_t = unsigned __int128;
 
 struct ThreadInfo {
-  uint16_t thread_id = 0; // ID of the thread
-  std::array<GameHistory, GameSize>
-      game_hist;       // all positions from earlier in the game
-  uint16_t game_ply;   // how far we're into the game
-  uint16_t search_ply; // depth that we are in the search tree
-
-  uint64_t tb_hits;
-  uint64_t nodes; // Total nodes searched so far this search
+  uint16_t thread_id = 0;
+  std::array<GameHistory, GameSize> game_hist;
+  uint16_t game_ply = 0;
+  uint16_t search_ply = 0;
+  uint64_t tb_hits = 0;
+  uint64_t nodes = 0;
   std::vector<RootMoveInfo> root_moves;
-
-  std::chrono::steady_clock::time_point start_time; // Start time of the search
-
-  int seldepth;
-
-  uint32_t max_time;
-  uint32_t opt_time;
-  uint32_t original_opt;
-
-  uint16_t time_checks;
-
+  std::chrono::steady_clock::time_point start_time;
+  int seldepth = 0;
+  uint32_t max_time = 0;
+  uint32_t opt_time = 0;
+  uint32_t original_opt = 0;
+  uint16_t time_checks = 0;
   NNUE_State nnue_state;
-
   MultiArray<int16_t, 14, 64> HistoryScores;
   MultiArray<int16_t, 14, 64, 14, 64> ContHistScores;
   MultiArray<int16_t, 14, 64, 14, 64> ContCorrHist;
@@ -43,41 +39,32 @@ struct ThreadInfo {
   MultiArray<int16_t, 2, 2, 16384> NonPawnCorrHist;
   std::array<Move, MaxSearchDepth + 1> KillerMoves;
   std::array<int16_t, MaxSearchDepth + 2> FailHighCount;
-
-  uint8_t current_iter;
+  uint8_t current_iter = 0;
   uint16_t multipv = 1;
-  uint16_t multipv_index;
-
-  Move excluded_move;
+  uint16_t multipv_index = 0;
+  Move excluded_move = MoveNone;
   std::array<Move, ListSize> best_moves;
   std::array<int, ListSize> best_scores;
-
   uint8_t max_iter_depth = MaxSearchDepth;
   uint64_t max_nodes_searched = UINT64_MAX / 2;
   uint64_t opt_nodes_searched = UINT64_MAX / 2;
-
   bool doing_datagen = false;
   bool datagen_stop = false;
-
   bool is_human = false;
   int cp_accum_loss = 0;
   int cp_loss = 0;
-
   std::array<Move, MaxSearchDepth * MaxSearchDepth> pv;
   std::array<int, 5> pv_material;
-
   Position position;
-
   uint8_t searches = 0;
   volatile bool searching = false;
-  uint8_t phase;
+  uint8_t phase = 0;
 };
 
-RootMoveInfo *find_root_move(ThreadInfo &thread_info, Move move) {
-  for (int i = 0; i < thread_info.root_moves.size(); i++) {
-    if (thread_info.root_moves[i].move == move)
-      return &thread_info.root_moves[i];
-  }
+inline RootMoveInfo *find_root_move(ThreadInfo &thread_info, Move move) {
+  for (RootMoveInfo &root_move : thread_info.root_moves)
+    if (root_move.move == move)
+      return &root_move;
   return nullptr;
 }
 
@@ -85,41 +72,37 @@ struct ThreadData {
   std::vector<ThreadInfo> thread_infos;
   std::vector<std::thread> threads;
   int num_threads = 1;
-  std::atomic<bool> stop = true;
-  std::atomic<bool> terminate = false;
+  std::atomic<bool> stop{true};
+  std::atomic<bool> terminate{false};
   bool is_frc = false;
   int move_overhead = 50;
 };
 
-ThreadData thread_data;
+inline ThreadData thread_data;
+inline uint64_t TT_size = 1 << 20;
+inline std::vector<TTBucket> TT(TT_size);
 
-uint64_t TT_size = (1 << 20);
-std::vector<TTBucket> TT(TT_size);
-
-void new_game(ThreadInfo &thread_info, std::vector<TTBucket> &TT) {
-  // Reset TT and other thread_info values for a new game
-
+inline void new_game(ThreadInfo &thread_info, std::vector<TTBucket> &TT) {
+  auto clear = [](auto &table) { std::memset(&table, 0, sizeof(table)); };
+  clear(thread_info.HistoryScores);
+  clear(thread_info.ContHistScores);
+  clear(thread_info.CapHistScores);
+  clear(thread_info.PawnCorrHist);
+  clear(thread_info.NonPawnCorrHist);
+  clear(thread_info.ContCorrHist);
+  clear(thread_info.game_hist);
+  std::memset(TT.data(), 0, TT.size() * sizeof(TTBucket));
   thread_info.game_ply = 6;
   thread_info.thread_id = 0;
-  std::memset(&thread_info.HistoryScores, 0, sizeof(thread_info.HistoryScores));
-  std::memset(&thread_info.ContHistScores, 0,
-              sizeof(thread_info.ContHistScores));
-  std::memset(&thread_info.CapHistScores, 0, sizeof(thread_info.CapHistScores));
-  std::memset(&thread_info.PawnCorrHist, 0, sizeof(thread_info.PawnCorrHist));
-  std::memset(&thread_info.NonPawnCorrHist, 0,
-              sizeof(thread_info.NonPawnCorrHist));
-  std::memset(&thread_info.ContCorrHist, 0, sizeof(thread_info.ContCorrHist));
-  std::memset(&thread_info.game_hist, 0, sizeof(thread_info.game_hist));
-  std::memset(&TT[0], 0, TT_size * sizeof(TT[0]));
   thread_info.searches = 0;
   thread_info.cp_accum_loss = 0;
 }
 
-uint16_t get_hash_low_bits(uint64_t hash) {
+inline uint16_t get_hash_low_bits(uint64_t hash) {
   return static_cast<uint16_t>(hash);
 }
 
-int32_t score_to_tt(int32_t score, int32_t ply) {
+inline int32_t score_to_tt(int32_t score, int32_t ply) {
   if (score == ScoreNone)
     return ScoreNone;
   if (score >= ScoreWin)
@@ -129,7 +112,7 @@ int32_t score_to_tt(int32_t score, int32_t ply) {
   return score;
 }
 
-int32_t score_from_tt(int32_t score, int32_t ply) {
+inline int32_t score_from_tt(int32_t score, int32_t ply) {
   if (score == ScoreNone)
     return ScoreNone;
   if (score >= ScoreWin)
@@ -139,150 +122,118 @@ int32_t score_from_tt(int32_t score, int32_t ply) {
   return score;
 }
 
-void resize_TT(int size) {
+inline void resize_TT(int size) {
   TT_size = static_cast<uint64_t>(size) * 1024 * 1024 / sizeof(TTBucket);
   TT.resize(TT_size);
-  std::memset(&TT[0], 0, TT_size * sizeof(TT[0]));
+  std::memset(TT.data(), 0, TT.size() * sizeof(TTBucket));
 }
 
-uint64_t hash_to_idx(uint64_t hash) {
-  return (uint128_t(hash) * uint128_t(TT_size)) >> 64;
+inline uint64_t hash_to_idx(uint64_t hash) {
+  return static_cast<uint128_t>(hash) * TT_size >> 64;
 }
 
-int entry_quality(TTEntry &entry, int searches) {
-  int age_diff = (MaxAge + searches - entry.get_age()) % MaxAge;
+inline int entry_quality(TTEntry &entry, int searches) {
+  const int age_diff = (MaxAge + searches - entry.get_age()) % MaxAge;
   return entry.depth - age_diff * 8;
 }
 
-TTEntry &probe_entry(uint64_t hash, bool &hit, uint8_t searches,
-                     std::vector<TTBucket> &TT) {
-
-  uint16_t hash_key = get_hash_low_bits(hash);
+inline TTEntry &probe_entry(uint64_t hash, bool &hit, uint8_t searches,
+                            std::vector<TTBucket> &TT) {
+  const uint16_t hash_key = get_hash_low_bits(hash);
   auto &entries = TT[hash_to_idx(hash)].entries;
-
-  for (int i = 0; i < BucketEntries; i++) {
-    bool empty =
-        entries[i].score == 0 && entries[i].get_type() == EntryTypes::None;
-
-    if (empty || entries[i].position_key == hash_key) {
+  for (TTEntry &entry : entries) {
+    const bool empty = entry.score == 0 && entry.get_type() == EntryTypes::None;
+    if (empty || entry.position_key == hash_key) {
       hit = !empty;
-      entries[i].age_bound = (searches << 2) | entries[i].get_type();
-      return entries[i];
+      entry.age_bound = (searches << 2) | entry.get_type();
+      return entry;
     }
   }
-
-  TTEntry *worst = &(entries[0]);
+  TTEntry *worst = &entries[0];
   int worst_quality = entry_quality(*worst, searches);
-
   for (int i = 1; i < BucketEntries; i++) {
-    int this_quality = entry_quality(entries[i], searches);
-    if (this_quality < worst_quality) {
-      worst = &(entries[i]);
-      worst_quality = this_quality;
+    const int quality = entry_quality(entries[i], searches);
+    if (quality < worst_quality) {
+      worst = &entries[i];
+      worst_quality = quality;
     }
   }
-
   hit = false;
   return *worst;
 }
 
-void insert_entry(
-    TTEntry &entry, uint64_t hash, int depth, Move best_move,
-    int32_t static_eval, int32_t score, uint8_t bound_type,
-    uint8_t searches) { // Inserts an entry into the transposition table.
-
-  uint16_t hash_key = get_hash_low_bits(hash);
-
-  if (best_move != MoveNone || hash_key != entry.position_key) {
+inline void insert_entry(TTEntry &entry, uint64_t hash, int depth,
+                         Move best_move, int32_t static_eval, int32_t score,
+                         uint8_t bound_type, uint8_t searches) {
+  const uint16_t hash_key = get_hash_low_bits(hash);
+  const bool same_position = entry.position_key == hash_key;
+  if (best_move != MoveNone || !same_position)
     entry.best_move = best_move;
-  }
-
-  if (entry.position_key == hash_key && (bound_type != EntryTypes::Exact) &&
-      entry.depth > depth + 4) {
+  if (same_position && bound_type != EntryTypes::Exact &&
+      entry.depth > depth + 4)
     return;
-  }
-
-  entry.position_key = hash_key, entry.depth = static_cast<uint8_t>(depth),
-  entry.static_eval = static_eval, entry.score = score,
+  entry.position_key = hash_key;
+  entry.depth = static_cast<uint8_t>(depth);
+  entry.static_eval = static_eval;
+  entry.score = score;
   entry.age_bound = (searches << 2) | bound_type;
 }
 
-void calculate(Position &position) { // Calculates the zobrist key of
-                                     // a given position.
-  // Useful when initializing positions, in search though
-  // incremental updates are faster.
+inline void calculate(Position &position) {
   uint64_t hash = 0;
   uint64_t pawn_hash = 0;
-  position.non_pawn_key[Colors::White] = 0,
+  position.non_pawn_key[Colors::White] = 0;
   position.non_pawn_key[Colors::Black] = 0;
-
-  for (int indx = 0; indx < 64; indx++) {
-    int piece = position.board[indx];
-    if (piece) {
-      hash ^= zobrist_keys[get_zobrist_key(piece, indx)];
-      if (get_piece_type(piece) == PieceTypes::Pawn) {
-        pawn_hash ^= zobrist_keys[get_zobrist_key(piece, indx)];
-      } else {
-        position.non_pawn_key[get_color(piece)] ^=
-            zobrist_keys[get_zobrist_key(piece, indx)];
-      }
-    }
+  for (int sq = 0; sq < 64; sq++) {
+    const int piece = position.board[sq];
+    if (!piece)
+      continue;
+    const auto key = zobrist_keys[get_zobrist_key(piece, sq)];
+    hash ^= key;
+    if (get_piece_type(piece) == PieceTypes::Pawn)
+      pawn_hash ^= key;
+    else
+      position.non_pawn_key[get_color(piece)] ^= key;
   }
-  if (position.color) {
+  if (position.color)
     hash ^= zobrist_keys[side_index];
-  }
-  if (position.ep_square != 255) {
+  if (position.ep_square != 255)
     hash ^= zobrist_keys[ep_index];
-  }
-  for (int indx = castling_index; indx < 778; indx++) {
-    if (position.castling_squares[indx > 775][(indx & 1)] != SquareNone) {
-      hash ^= zobrist_keys[indx];
-    }
-  }
+  for (int i = castling_index; i < 778; i++)
+    if (position.castling_squares[i > 775][i & 1] != SquareNone)
+      hash ^= zobrist_keys[i];
   position.zobrist_key = hash;
   position.pawn_key = pawn_hash;
 }
 
-int get_corrhist_index(uint64_t key) { return key % 16384; }
+inline int get_corrhist_index(uint64_t key) { return key % 16384; }
 
-int64_t time_elapsed(std::chrono::steady_clock::time_point start_time) {
-  // get the time that has elapsed since the start of search
-
-  auto now = std::chrono::steady_clock::now();
-  return std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time)
-      .count();
+inline int64_t time_elapsed(std::chrono::steady_clock::time_point start_time) {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now() - start_time).count();
 }
-
-// ty to Ciekce (https://github.com/Ciekce/Stormphrax) for providing this code
-// in a pinch to fix a critical bug.
 
 class Barrier {
 public:
-  Barrier(int64_t expected) { reset(expected); }
+  explicit Barrier(int64_t expected) { reset(expected); }
 
-  auto reset(int64_t expected) -> void {
-
-    m_total.store(expected, std::memory_order::seq_cst);
-    m_current.store(expected, std::memory_order::seq_cst);
+  void reset(int64_t expected) {
+    m_total.store(expected);
+    m_current.store(expected);
   }
 
-  auto arrive_and_wait() {
-    std::unique_lock lock{wait_mutex};
-
-    const auto current = --m_current;
-
-    if (current > 0) {
+  void arrive_and_wait() {
+    std::unique_lock lock{m_mutex};
+    if (--m_current > 0) {
       const auto phase = m_phase.load(std::memory_order::relaxed);
-      wait_signal.wait(lock, [this, phase] {
-        return (phase - m_phase.load(std::memory_order::acquire)) < 0;
+      m_signal.wait(lock, [this, phase] {
+        return phase - m_phase.load(std::memory_order::acquire) < 0;
       });
     } else {
-      const auto total = m_total.load(std::memory_order::acquire);
-      m_current.store(total, std::memory_order::release);
-
+      m_current.store(m_total.load(std::memory_order::acquire),
+                      std::memory_order::release);
       m_phase++;
-
-      wait_signal.notify_all();
+      m_signal.notify_all();
     }
   }
 
@@ -290,11 +241,10 @@ private:
   std::atomic<int64_t> m_total{};
   std::atomic<int64_t> m_current{};
   std::atomic<int64_t> m_phase{};
-
-  std::mutex wait_mutex{};
-  std::condition_variable wait_signal{};
+  std::mutex m_mutex{};
+  std::condition_variable m_signal{};
 };
 
-Barrier reset_barrier{1};
-Barrier idle_barrier{1};
-Barrier search_end_barrier{1};
+inline Barrier reset_barrier{1};
+inline Barrier idle_barrier{1};
+inline Barrier search_end_barrier{1};
