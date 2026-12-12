@@ -25,7 +25,7 @@ build: $(SOURCES)
 
 default: build
 
-datagen: datagen/datagen.cpp
+datagen: datagen/datagen.cpp src/fathom/src/tbprobe.c
 	$(CXX) $^ $(CXXFLAGS) -o data $(LINKER)
 
 # --- Native AArch64 build (on ARM host) -----------------------------------
