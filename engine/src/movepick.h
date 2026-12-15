@@ -1,272 +1,207 @@
 #pragma once
+
 #include "movegen.h"
+#include <algorithm>
+#include <cstdint>
 
 namespace Stages {
-constexpr uint8_t TT = 0;
-constexpr uint8_t GenCaptures = 1;
-constexpr uint8_t Captures = 2;
-constexpr uint8_t GenQuiets = 3;
-constexpr uint8_t Quiets = 4;
-constexpr uint8_t BadCaptures = 5;
-constexpr uint8_t BadQuiets = 6;
-} // namespace Stages
+enum Stage : std::uint8_t {
+    TT, GenCaptures, Captures, GenQuiets, Quiets, BadCaptures, BadQuiets
+};
+}
 
 namespace MovePickerTuning {
-constexpr int VictimScale = 100;
-constexpr int CaptureHistorySeeDivisor = 128;
-constexpr int MaxCaptureHistorySeeAdjustment = 128;
-constexpr int ImmediateContinuationWeight = 2;
-// Quiets scoring below this are deferred until after the bad captures.
-// Compatible with update_history gravity limit of 16384.
-constexpr int BadQuietThreshold = -12000;
-} // namespace MovePickerTuning
+inline constexpr int VictimScale = 100;
+inline constexpr int CaptureHistorySeeDivisor = 128;
+inline constexpr int MaxCaptureHistorySeeAdjustment = 128;
+inline constexpr int ImmediateContinuationWeight = 2;
+inline constexpr int BadQuietThreshold = -12000;
+}
 
 struct MovePicker {
-  int see_threshold;
-  int stage;
-  uint64_t checkers;
-  int idx = 0;             // index into captures
-  int quiet_idx = 0;       // index into quiets (shared by good and bad quiets)
-  int bad_capture_idx = 0; // index into bad captures
+    std::uint64_t checkers;
+    const GameHistory *ss;
+    int see_threshold, idx, bad_capture_idx, good_quiet_end;
+    Stages::Stage stage;
+    MoveInfo captures, quiets;
 
-  MoveInfo captures;
-  MoveInfo quiets;
-  MoveInfo bad_captures;
-  GameHistory *ss;
+    void prepare_captures(Position &position, const ThreadInfo &thread) {
+        captures.len = movegen_dispatch<Generate::GenCaptures>(
+            position, captures.moves.data(), checkers);
+
+        const auto enemies = position.colors_bb[position.color ^ 1];
+
+        for (int i = 0; i < captures.len; ++i) {
+            const Move move = captures.moves[i];
+            const int from = extract_from(move), to = extract_to(move);
+            const int piece = position.board[from];
+            const int type = get_piece_type(piece);
+            int victim = 0;
+
+            if (enemies & (1ULL << to))
+                victim = SeeValues[get_piece_type(position.board[to])];
+            else if (type == PieceTypes::Pawn && ((from ^ to) & 7))
+                victim = SeeValues[PieceTypes::Pawn];
+
+            const int base = extract_promo(move) == Promos::Queen
+                           ? QueenPromoScore : GoodCaptureBaseScore;
+
+            captures.scores[i] = base + victim * MovePickerTuning::VictimScale
+                               - SeeValues[type] + thread.CapHistScores[piece][to];
+        }
+    }
+
+    void prepare_quiets(Position &position, const ThreadInfo &thread) {
+        good_quiet_end = quiets.len = movegen_dispatch<Generate::GenQuiets>(
+            position, quiets.moves.data(), checkers);
+
+        if (!good_quiet_end)
+            return;
+
+        const int enemy = position.color ^ 1;
+        const int king = get_king_pos(position, enemy);
+        const auto occupied = position.colors_bb[Colors::White]
+                            | position.colors_bb[Colors::Black];
+        const auto king_zone = KingAttacks[king] | (1ULL << king);
+
+        std::uint64_t checks[PieceTypes::King + 1]{};
+        checks[PieceTypes::Pawn] = PawnAttacks[enemy][king];
+        checks[PieceTypes::Knight] = KnightAttacks[king];
+        checks[PieceTypes::Bishop] = get_bishop_attacks(king, occupied);
+        checks[PieceTypes::Rook] = get_rook_attacks(king, occupied);
+        checks[PieceTypes::Queen] = checks[PieceTypes::Bishop] | checks[PieceTypes::Rook];
+
+        const int ply = thread.search_ply;
+        const Move killer = thread.KillerMoves[ply];
+        const auto continuation = [&](int distance) {
+            const auto *entry = ss && distance <= ply ? ss - distance : nullptr;
+            return entry && entry->played_move != MoveNone
+                 ? &thread.ContHistScores[entry->piece_moved][extract_to(entry->played_move)]
+                 : nullptr;
+        };
+
+        const auto one_ply = continuation(1);
+        const auto two_ply = continuation(2);
+        const auto four_ply = continuation(4);
+
+        for (int i = 0; i < good_quiet_end;) {
+            const Move move = quiets.moves[i];
+            int score = KillerMoveScore;
+
+            if (move != killer) {
+                const int piece = position.board[extract_from(move)];
+                const int to = extract_to(move);
+                const auto target = 1ULL << to;
+
+                score = thread.HistoryScores[piece][to];
+                if (one_ply)
+                    score += MovePickerTuning::ImmediateContinuationWeight * (*one_ply)[piece][to];
+                if (two_ply)
+                    score += (*two_ply)[piece][to];
+                if (four_ply)
+                    score += (*four_ply)[piece][to];
+                if (checks[get_piece_type(piece)] & target)
+                    score += QuietCheckBonus;
+                if (king_zone & target)
+                    score += QuietKingZoneBonus;
+            }
+
+            if (score >= MovePickerTuning::BadQuietThreshold) {
+                quiets.scores[i++] = score;
+            } else {
+                quiets.moves[i] = quiets.moves[--good_quiet_end];
+                quiets.moves[good_quiet_end] = move;
+                quiets.scores[good_quiet_end] = score;
+            }
+        }
+    }
 };
 
 inline void init_picker(MovePicker &picker, Position &, int threshold,
-                        uint64_t checkers, GameHistory *ss) {
-  picker.see_threshold = threshold;
-  picker.stage = Stages::TT;
-  picker.checkers = checkers;
-  picker.idx = 0;
-  picker.quiet_idx = 0;
-  picker.bad_capture_idx = 0;
-  picker.captures.len = 0;
-  picker.quiets.len = 0;
-  picker.bad_captures.len = 0;
-  picker.ss = ss;
+                        std::uint64_t checkers, GameHistory *ss) {
+    picker.stage = Stages::TT;
+    picker.see_threshold = threshold;
+    picker.checkers = checkers;
+    picker.ss = ss;
+    picker.idx = picker.bad_capture_idx = picker.good_quiet_end = 0;
+    picker.captures.len = picker.quiets.len = 0;
 }
 
-static inline int capture_see_adjustment(const ThreadInfo &thread_info,
-                                         int from_piece, int to) {
-  int see_adjustment = thread_info.CapHistScores[from_piece][to] /
-                       MovePickerTuning::CaptureHistorySeeDivisor;
-
-  if (see_adjustment > MovePickerTuning::MaxCaptureHistorySeeAdjustment) {
-    see_adjustment = MovePickerTuning::MaxCaptureHistorySeeAdjustment;
-  } else if (see_adjustment <
-             -MovePickerTuning::MaxCaptureHistorySeeAdjustment) {
-    see_adjustment = -MovePickerTuning::MaxCaptureHistorySeeAdjustment;
-  }
-
-  return see_adjustment;
+inline int capture_see_adjustment(const ThreadInfo &thread, int piece, int to) {
+    using namespace MovePickerTuning;
+    return std::clamp<int>(thread.CapHistScores[piece][to] / CaptureHistorySeeDivisor,
+                           -MaxCaptureHistorySeeAdjustment, MaxCaptureHistorySeeAdjustment);
 }
 
-inline Move next_move(MovePicker &picker, Position &position,
-                      ThreadInfo &thread_info, Move tt_move, bool skip_quiets) {
-  if (picker.stage == Stages::TT) {
-    picker.stage++;
+inline Move next_move(MovePicker &picker, Position &position, ThreadInfo &thread,
+                      Move tt_move, bool skip_quiets) {
+    auto &captures = picker.captures;
+    auto &quiets = picker.quiets;
 
-    if (tt_move != MoveNone &&
-        is_pseudo_legal(position, tt_move, picker.checkers)) {
-      return tt_move;
-    }
-  }
+    const auto next_quiet = [&](int end) -> Move {
+        while (!skip_quiets && picker.idx < end) {
+            const Move move = get_next_move(quiets.moves.data(), quiets.scores.data(),
+                                            picker.idx++, end);
+            if (move != tt_move)
+                return move;
+        }
+        return MoveNone;
+    };
 
-  if (picker.stage == Stages::GenCaptures) {
-    picker.captures.len = movegen_dispatch<Generate::GenCaptures>(
-        position, picker.captures.moves.data(), picker.checkers);
+    switch (picker.stage) {
+    case Stages::TT:
+        picker.stage = Stages::GenCaptures;
+        if (tt_move != MoveNone && is_pseudo_legal(position, tt_move, picker.checkers))
+            return tt_move;
+        [[fallthrough]];
 
-    for (int i = 0; i < picker.captures.len; ++i) {
-      Move move = picker.captures.moves[i];
+    case Stages::GenCaptures:
+        picker.prepare_captures(position, thread);
+        picker.stage = Stages::Captures;
+        [[fallthrough]];
 
-      int from = extract_from(move);
-      int to = extract_to(move);
-      int from_piece = position.board[from];
-      int to_piece = position.board[to];
-      int attacker_value = SeeValues[get_piece_type(from_piece)];
-      int victim_value = SeeValues[get_piece_type(to_piece)];
-      int capture_history = thread_info.CapHistScores[from_piece][to];
+    case Stages::Captures:
+        while (picker.idx < captures.len) {
+            const Move move = get_next_move(captures.moves.data(), captures.scores.data(),
+                                            picker.idx++, captures.len);
+            if (move == tt_move)
+                continue;
 
-      if (victim_value == 0 && (from & 7) != (to & 7)) {
-        victim_value = attacker_value;
-      }
+            const int adjustment = capture_see_adjustment(
+                thread, position.board[extract_from(move)], extract_to(move));
 
-      int base = extract_promo(move) == Promos::Queen ? QueenPromoScore
-                                                      : GoodCaptureBaseScore;
+            if (SEE(position, move, picker.see_threshold - adjustment))
+                return move;
 
-      picker.captures.scores[i] = base +
-                                  victim_value * MovePickerTuning::VictimScale -
-                                  attacker_value + capture_history;
-    }
-
-    picker.stage++;
-  }
-
-  if (picker.stage == Stages::Captures) {
-    while (picker.idx < picker.captures.len) {
-      Move move = get_next_move(picker.captures.moves.data(),
-                                picker.captures.scores.data(), picker.idx++,
-                                picker.captures.len);
-
-      if (move == tt_move) {
-        continue;
-      }
-
-      int from_piece = position.board[extract_from(move)];
-      int to = extract_to(move);
-      int see_adjustment = capture_see_adjustment(thread_info, from_piece, to);
-
-      if (SEE(position, move, picker.see_threshold - see_adjustment)) {
-        return move;
-      }
-
-      // Captures are picked in score order, so bad captures stay sorted.
-      picker.bad_captures.moves[picker.bad_captures.len++] = move;
-    }
-
-    picker.stage++;
-  }
-
-  if (picker.stage == Stages::GenQuiets) {
-    if (skip_quiets) {
-      // Don't waste time generating and scoring quiets that will never be
-      // searched; go straight to the bad captures.
-      picker.quiets.len = 0;
-      picker.stage = Stages::BadCaptures;
-    } else {
-      picker.quiets.len = movegen_dispatch<Generate::GenQuiets>(
-          position, picker.quiets.moves.data(), picker.checkers);
-
-      const int opp_color = position.color ^ 1;
-      const uint64_t occ =
-          position.colors_bb[Colors::White] | position.colors_bb[Colors::Black];
-      const int their_king = get_king_pos(position, opp_color);
-      const uint64_t king_zone = KingAttacks[their_king] | (1ull << their_king);
-
-      uint64_t check_squares[PieceTypes::King + 1] = {};
-      check_squares[PieceTypes::Pawn] = PawnAttacks[opp_color][their_king];
-      check_squares[PieceTypes::Knight] = KnightAttacks[their_king];
-      check_squares[PieceTypes::Bishop] = get_bishop_attacks(their_king, occ);
-      check_squares[PieceTypes::Rook] = get_rook_attacks(their_king, occ);
-      check_squares[PieceTypes::Queen] =
-          check_squares[PieceTypes::Bishop] | check_squares[PieceTypes::Rook];
-
-      Move opponent_previous_move = (picker.ss - 1)->played_move;
-      Move own_previous_move = (picker.ss - 2)->played_move;
-      Move own_earlier_move = (picker.ss - 4)->played_move;
-
-      bool has_opponent_previous_move = opponent_previous_move != MoveNone;
-      bool has_own_previous_move = own_previous_move != MoveNone;
-      bool has_own_earlier_move = own_earlier_move != MoveNone;
-
-      int opponent_previous_to =
-          has_opponent_previous_move ? extract_to(opponent_previous_move) : 0;
-      int own_previous_to =
-          has_own_previous_move ? extract_to(own_previous_move) : 0;
-      int own_earlier_to =
-          has_own_earlier_move ? extract_to(own_earlier_move) : 0;
-
-      int opponent_previous_piece = (picker.ss - 1)->piece_moved;
-      int own_previous_piece = (picker.ss - 2)->piece_moved;
-      int own_earlier_piece = (picker.ss - 4)->piece_moved;
-
-      Move killer = thread_info.KillerMoves[thread_info.search_ply];
-
-      for (int i = 0; i < picker.quiets.len; ++i) {
-        Move move = picker.quiets.moves[i];
-
-        if (move == killer) {
-          picker.quiets.scores[i] = KillerMoveScore;
-          continue;
+            captures.moves[picker.bad_capture_idx++] = move;
         }
 
-        int piece = position.board[extract_from(move)];
-        int piece_type = get_piece_type(piece);
-        int to = extract_to(move);
-        uint64_t to_bb = 1ull << to;
-        int score = thread_info.HistoryScores[piece][to];
+        captures.len = picker.bad_capture_idx;
+        picker.idx = picker.bad_capture_idx = 0;
+        picker.stage = Stages::GenQuiets;
+        [[fallthrough]];
 
-        if (has_opponent_previous_move) {
-          score += MovePickerTuning::ImmediateContinuationWeight *
-                   thread_info.ContHistScores[opponent_previous_piece]
-                                             [opponent_previous_to][piece][to];
-        }
+    case Stages::GenQuiets:
+        if (!skip_quiets)
+            picker.prepare_quiets(position, thread);
+        picker.stage = Stages::Quiets;
+        [[fallthrough]];
 
-        if (has_own_previous_move) {
-          score += thread_info.ContHistScores[own_previous_piece]
-                                             [own_previous_to][piece][to];
-        }
+    case Stages::Quiets:
+        if (const Move move = next_quiet(picker.good_quiet_end); move != MoveNone)
+            return move;
+        picker.stage = Stages::BadCaptures;
+        [[fallthrough]];
 
-        if (has_own_earlier_move) {
-          score += thread_info.ContHistScores[own_earlier_piece]
-                                             [own_earlier_to][piece][to];
-        }
+    case Stages::BadCaptures:
+        if (picker.bad_capture_idx < captures.len)
+            return captures.moves[picker.bad_capture_idx++];
+        picker.stage = Stages::BadQuiets;
+        [[fallthrough]];
 
-        if (check_squares[piece_type] & to_bb) {
-          score += QuietCheckBonus;
-        }
-        if (to_bb & king_zone) {
-          score += QuietKingZoneBonus;
-        }
-
-        picker.quiets.scores[i] = score;
-      }
-
-      picker.stage++;
-    }
-  }
-
-  if (picker.stage == Stages::Quiets) {
-    // Good quiets: returned before bad captures.
-    while (!skip_quiets && picker.quiet_idx < picker.quiets.len) {
-      int i = picker.quiet_idx;
-      Move move =
-          get_next_move(picker.quiets.moves.data(), picker.quiets.scores.data(),
-                        picker.quiet_idx++, picker.quiets.len);
-
-      // Quiets come out in descending order. Once we hit one below the
-      // threshold, all remaining quiets are "bad" and are deferred.
-      if (picker.quiets.scores[i] < MovePickerTuning::BadQuietThreshold) {
-        picker.quiet_idx = i;
-        break;
-      }
-
-      if (move == tt_move) {
-        continue;
-      }
-
-      return move;
-    }
-
-    picker.stage = Stages::BadCaptures;
-  }
-
-  if (picker.stage == Stages::BadCaptures) {
-    if (picker.bad_capture_idx < picker.bad_captures.len) {
-      return picker.bad_captures.moves[picker.bad_capture_idx++];
-    }
-
-    picker.stage = Stages::BadQuiets;
-  }
-
-  if (picker.stage == Stages::BadQuiets) {
-    while (!skip_quiets && picker.quiet_idx < picker.quiets.len) {
-      Move move =
-          get_next_move(picker.quiets.moves.data(), picker.quiets.scores.data(),
-                        picker.quiet_idx++, picker.quiets.len);
-
-      if (move == tt_move) {
-        continue;
-      }
-
-      return move;
+    case Stages::BadQuiets:
+        return next_quiet(quiets.len);
     }
 
     return MoveNone;
-  }
-
-  return MoveNone;
 }
