@@ -435,9 +435,14 @@ void uci(ThreadInfo &thread_info, Position &position) {
 
       // Calculate time allotted to search
 
-      time = std::max(2, time - thread_data.move_overhead);
-      thread_info.max_time = time * 8 / 10;
-      thread_info.opt_time = (time / 20 + increment) * 6 / 10;
+      if (time == INT32_MAX) {
+        thread_info.max_time = INT32_MAX / 2;
+        thread_info.opt_time = INT32_MAX / 2;
+      } else {
+        time = std::max(2, time - thread_data.move_overhead);
+        thread_info.max_time = static_cast<int64_t>(time) * 8 / 10;
+        thread_info.opt_time = (time / 20 + increment) * 6 / 10;
+      }
 
     run:
       run_thread(position, thread_info, s);
