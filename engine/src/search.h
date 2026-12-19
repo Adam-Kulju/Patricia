@@ -698,6 +698,12 @@ int search(int alpha, int beta, int depth, bool cutnode, Position &position,
       if (pv_skip) {
         continue;
       }
+      if (!thread_info.search_moves.empty() &&
+          std::find(thread_info.search_moves.begin(),
+                    thread_info.search_moves.end(),
+                    move) == thread_info.search_moves.end()) {
+        continue;
+      }
     }
 
     if (move == excluded_move) {
