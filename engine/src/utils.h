@@ -24,6 +24,7 @@ struct ThreadInfo {
   uint64_t tb_hits = 0;
   uint64_t nodes = 0;
   std::vector<RootMoveInfo> root_moves;
+  std::vector<Move> search_moves;
   std::chrono::steady_clock::time_point start_time;
   int seldepth = 0;
   uint32_t max_time = 0;
